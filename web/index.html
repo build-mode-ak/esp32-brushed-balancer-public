@@ -1,0 +1,518 @@
+<!doctype html>
+<!--
+  The web page of the robot. The robot serves this file itself and talks to it over a WebSocket at /ws: live data comes
+  in 20 times a second, commands go out. Nothing is loaded from the internet, the robot's own Wi-Fi has none.
+
+  To work on the page without a robot, run tools/page_preview.py and open http://localhost:8080
+  http://localhost:8080/?robot=192.168.4.1 talks to the real robot. Browsers give a gamepad only to such a local page.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Balancer</title>
+<style>
+:root{color-scheme:dark;--pid:#f90;--lqr:#e6e;--nn:#5d5;--tilt:#4cf}
+*{box-sizing:border-box}
+body{font:16px system-ui,sans-serif;background:#111;color:#eee;margin:0 auto;padding:12px;max-width:860px}
+h1{font-size:18px;margin:0 0 6px;display:flex;justify-content:space-between;align-items:center}
+h2{font-size:14px;font-weight:600;color:#999;margin:14px 0 6px}
+#mode{padding:2px 12px;border-radius:12px;background:#444;font-size:15px}
+#mode.balancing{background:#1a7f37}#mode.armed{background:#9a6700}#mode.offline{background:#b62324}
+#note{min-height:20px;color:#fc6;font-size:14px}
+.read{display:flex;gap:8px;margin:8px 0}
+.read div,.grid div{flex:1;background:#1c1c1c;border-radius:8px;padding:6px 8px}
+.read small,.grid small{display:block;color:#999;font-size:12px}
+.read b{font-size:22px;font-variant-numeric:tabular-nums}
+.btns{display:flex;gap:8px;margin:8px 0}
+button{font:inherit;color:#eee;background:#2d333b;border:1px solid #555;border-radius:8px;padding:10px;cursor:pointer}
+button:disabled{color:#777;cursor:default}
+.btns button{flex:1}
+#stop{background:#b62324;border-color:#b62324;font-weight:bold;flex:2}
+#ctlrow span{flex:none;align-self:center;min-width:80px;color:#999;font-size:14px}
+#ctlrow button.lead{background:#1a7f37;border-color:#1a7f37;font-weight:bold}
+#ctlrow button.chosen{background:#9a6700;border-color:#9a6700;font-weight:bold}
+canvas{width:100%;height:280px;background:#1c1c1c;border-radius:8px;display:block}
+#dchart{height:160px;margin-top:8px}
+.legend{font-size:12px;color:#999;margin:2px 0 10px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px}
+#drive{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0}
+#pad{position:relative;flex:none;width:180px;height:180px;background:#1c1c1c;border:1px solid #444;border-radius:12px;
+  touch-action:none;user-select:none;cursor:grab}
+#pad::before,#pad::after{content:'';position:absolute;background:#333}
+#pad::before{left:50%;top:8px;bottom:8px;width:1px}#pad::after{top:50%;left:8px;right:8px;height:1px}
+#knob{position:absolute;left:calc(50% - 22px);top:calc(50% - 22px);width:44px;height:44px;border-radius:50%;
+  background:var(--tilt);opacity:.8;pointer-events:none}
+.dread{flex:1;min-width:240px}
+.flags{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;font-size:14px;min-height:26px}
+.flags span{padding:2px 10px;border-radius:12px;background:#444}
+#zero{background:#9a6700;display:none}#zero.on{display:inline}
+#keyshow{display:none}#keyshow.on{display:inline;background:#2d4a6b}#keyshow.away{display:inline;background:#5a3b00}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px}
+.grid b{font-size:18px;font-variant-numeric:tabular-nums}
+.hint{display:block;color:#999;font-size:12px;margin-top:6px}
+details{background:#161616;border-radius:8px;margin:0 0 6px;padding:0 10px}
+summary{cursor:pointer;padding:10px 0;color:#ccc}
+.p{display:flex;align-items:center;gap:6px;margin:0 0 6px}
+.p label{flex:1;font-size:14px}.p small{color:#999}
+.p input{font:inherit;width:92px;text-align:right;background:#1c1c1c;color:#eee;border:1px solid #555;border-radius:8px;padding:8px}
+.p button{width:44px}
+#info{font-size:12px;color:#999;margin-top:12px;white-space:pre-line}
+</style>
+</head>
+<body>
+<h1>Balancer <span id="mode" class="offline">OFFLINE</span></h1>
+<div id="note"></div>
+
+<div class="read">
+<div><small>tilt, deg</small><b id="theta">-</b></div>
+<div><small>speed, cm/s</small><b id="speed">-</b></div>
+<div><small>command, %</small><b id="u">-</b></div>
+<div><small>battery, V</small><b id="vbat">-</b></div>
+</div>
+
+<div class="btns">
+<button id="arm">START</button>
+<button id="stop">STOP</button>
+<button id="kick" title="A short test push, the same for every controller">PUSH</button>
+</div>
+<div class="btns" id="ctlrow"><span>Controller</span></div>
+
+<div id="drive">
+<div id="pad" title="Drag: up is forward, left turns left"><div id="knob"></div></div>
+<div class="dread">
+<div class="flags"><span id="zero">let go of the controls once</span><span id="keyshow"></span></div>
+<div class="grid">
+<div><small>speed / asked, cm/s</small><b id="dv">-</b></div>
+<div><small>turn / asked, deg/s</small><b id="dw">-</b></div>
+<div><small>heading, deg</small><b id="dhead">-</b></div>
+<div><small>from the hold point, cm</small><b id="dx">-</b></div>
+</div>
+<div class="btns"><button id="left90">&#8634; 90&deg;</button><button id="right90">90&deg; &#8635;</button></div>
+<small class="hint" id="dinfo"></small>
+</div>
+</div>
+
+<canvas id="chart"></canvas>
+<div class="legend"><i style="background:var(--tilt)"></i>tilt, full scale <span id="scale">5</span>&deg;
+<i style="background:#fff"></i>command to the motors, full scale 100 %
+<i style="background:var(--pid)"></i>PID <i style="background:var(--lqr)"></i>LQR
+<i style="background:var(--nn)"></i>NN: what each controller asks for (the last 20 s)</div>
+<canvas id="dchart"></canvas>
+<div class="legend"><i style="background:var(--tilt)"></i>speed (dashed: asked), full scale <span id="vscale">-</span> cm/s
+<i style="background:var(--pid)"></i>turn rate (dashed: asked), full scale <span id="wscale">-</span>&deg;/s (the last 10 s)</div>
+
+<h2>Settings</h2>
+<div id="params"></div>
+<div class="btns"><button id="defaults">Restore the built-in settings</button></div>
+<div id="info"></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+
+// --- Connection ---
+// The robot that served the page, or the one in ?robot=address
+const robotHost = new URLSearchParams(location.search).get('robot') || location.host;
+let socket = null, statusAt = 0;
+
+function connect() {
+  socket = new WebSocket('ws://' + robotHost + '/ws');
+  socket.binaryType = 'arraybuffer';
+  socket.onopen = () => send('params');
+  socket.onmessage = e => typeof e.data == 'string' ? onText(JSON.parse(e.data)) : onChart(e.data);
+  socket.onclose = () => { socket = null; setTimeout(connect, 1000); };
+}
+function send(line) {
+  if (socket && socket.readyState == 1) socket.send(line);
+}
+function onText(m) {
+  if (m.t == 's') { statusAt = Date.now(); onStatus(m); }
+  else if (m.t == 'p') onParams(m);
+}
+
+// --- Status ---
+// The names in a status message are those of statusMessage() in src/app/page_messages.cpp.
+const MODES = {idle: 'IDLE', armed: 'ARMED', balancing: 'BALANCING'};
+const NOTE_MS = 4000;
+let seen = null, notice = '', noticeAt = 0, paramsVersion = -1, paramsAskedAt = 0;
+
+function say(text) { notice = text; noticeAt = Date.now(); }
+
+function onStatus(s) {
+  if (seen) reportEvents(s, seen);
+  seen = s;
+  $('mode').textContent = MODES[s.mode] || s.mode;
+  $('mode').className = s.mode;
+  $('note').textContent = noteFor(s);
+  $('theta').textContent = s.th.toFixed(2);
+  $('speed').textContent = (s.v * 100).toFixed(0);
+  $('u').textContent = s.u.toFixed(0);
+  $('vbat').textContent = s.bat.toFixed(2);
+  $('arm').style.display = s.arm ? '' : 'none';
+  $('arm').disabled = s.mode != 'idle';
+  $('kick').disabled = s.mode != 'balancing';
+  showControllers(s);
+  showDrive(s);
+  showInfo(s);
+  askForParamsIfChanged(s);
+}
+
+// The robot counts its events. A counter that has grown means that something has happened since the last status.
+function reportEvents(s, before) {
+  if (s.refs > before.refs) say('No start: ' + s.ref);
+  if (s.cuts > before.cuts) say('Motors off: ' + s.cut + (s.wd ? ' (watchdog)' : ''));
+  if (s.lqrfb > before.lqrfb) say('LQR gave the robot back to PID');
+  if (s.nnfb > before.nnfb) say('The network gave the robot back to PID: ' + s.nnwhy);
+  if (s.dead > before.dead) say('Drive commands stopped: the robot stopped by itself');
+}
+
+function noteFor(s) {
+  if (Date.now() - noticeAt < NOTE_MS) return notice;
+  if (s.fault) return s.fault + ': reboot the robot';
+  if (s.mode == 'armed') return 'Hold the robot upright: it starts by itself';
+  if (!s.bias) return 'Keep the robot still for a second: the gyroscope is taking its zero';
+  if (s.mode == 'idle' && s.cut) return 'Last stop: ' + s.cut;
+  return '';
+}
+
+function showInfo(s) {
+  $('info').textContent =
+    'loop: ' + s.n + ' samples, ' + s.miss + ' missed, ' + s.bus + ' bus faults' +
+    '\nlast second: longest gap between samples ' + (s.gap / 1000).toFixed(2) + ' ms, longest sample-to-motors ' +
+    (s.lat / 1000).toFixed(2) + ' ms' +
+    '\nup ' + s.up + ' s, free memory ' + Math.round(s.heap / 1024) + ' kB; settings ' +
+    (s.unsaved ? 'changed, stored when the robot is idle' : 'stored');
+}
+
+// The settings can change on the robot itself or on another page.
+function askForParamsIfChanged(s) {
+  if (s.pv == paramsVersion || Date.now() - paramsAskedAt <= 1000) return;
+  paramsAskedAt = Date.now();
+  send('params');
+}
+
+setInterval(() => {
+  if (Date.now() - statusAt > 1500) {
+    $('mode').textContent = 'OFFLINE'; $('mode').className = 'offline';
+    $('note').textContent = 'No answer from the robot. Is this device on its Wi-Fi network?';
+  }
+}, 500);
+
+// --- Controllers ---
+// Green: the controller that balances the robot now. Amber: the one that will.
+const CONTROLLERS = ['PID', 'LQR', 'NN'];
+CONTROLLERS.forEach((name, n) => {
+  const b = document.createElement('button');
+  b.id = 'ctl' + n; b.textContent = name; b.disabled = true;
+  b.onclick = () => send('sel ' + n);
+  $('ctlrow').appendChild(b);
+});
+function showControllers(s) {
+  const why = [ '', s.lqr ? '' : 'The LQR gains are not set (k_th is 0)',
+    s.nn ? '' : 'The network is off: its self-test failed, or the LQR gains are not the ones it was trained on' ];
+  CONTROLLERS.forEach((_, n) => {
+    const b = $('ctl' + n);
+    b.disabled = !!why[n]; b.title = why[n];
+    b.className = s.mode == 'balancing' ? (s.lead == n ? 'lead' : '') : (s.sel == n && !why[n] ? 'chosen' : '');
+  });
+}
+
+$('arm').onclick = () => { if (confirm('Start balancing?\nHold the robot upright: it starts by itself.')) send('arm'); };
+$('stop').onclick = () => send('stop');
+$('kick').onclick = () => send('kick');
+$('left90').onclick = () => send('turn 90');
+$('right90').onclick = () => send('turn -90');
+
+// --- Settings ---
+let table = [];
+function decimals(step) { return step < 0.01 ? 3 : step < 0.1 ? 2 : step < 1 ? 1 : 0; }
+function onParams(m) {
+  paramsVersion = m.pv;
+  if (!table.length) buildParams(m.list);
+  table = m.list;
+  for (const p of m.list) {
+    const input = $('p_' + p.k);
+    if (input && document.activeElement !== input) input.value = +p.val.toFixed(4);
+  }
+}
+// One foldable group of rows for every group in the table.
+function buildParams(list) {
+  const groups = {};
+  for (const p of list) {
+    if (!groups[p.g]) {
+      const d = document.createElement('details');
+      d.innerHTML = '<summary>' + p.g + '</summary>';
+      $('params').appendChild(d);
+      groups[p.g] = d;
+    }
+    groups[p.g].appendChild(paramRow(p));
+  }
+}
+function paramRow(p) {
+  const row = document.createElement('div');
+  row.className = 'p';
+  row.innerHTML = '<label>' + p.l + ' <small>' + p.k + '</small></label><button>&minus;</button>' +
+    '<input type="number" id="p_' + p.k + '" min="' + p.min + '" max="' + p.max + '" step="' + p.step + '">' +
+    '<button>+</button>';
+  const input = row.querySelector('input'), buttons = row.querySelectorAll('button');
+  const set = v => { send('set ' + p.k + ' ' + v); };
+  const bump = dir => {
+    const v = Math.min(p.max, Math.max(p.min, (parseFloat(input.value) || 0) + dir * p.step));
+    input.value = v.toFixed(decimals(p.step)); set(input.value);
+  };
+  buttons[0].onclick = () => bump(-1);
+  buttons[1].onclick = () => bump(1);
+  input.onchange = () => { if (input.value !== '' && isFinite(input.value)) set(input.value); };
+  return row;
+}
+$('defaults').onclick = () => {
+  if (confirm('Put every setting back to the value built into the firmware?')) send('defaults');
+};
+
+// --- Charts ---
+// A binary message from the robot: its type (1), the number of points, how many were skipped, an empty byte, then 28
+// bytes per point (ChartSample in src/app/telemetry.h).
+const NONE = -32768, POINT = 28;
+const SPAN = 10000, DSPAN = 5000;     // the width of the two charts in control steps of 2 ms: 20 s and 10 s
+const GAP = 60;                       // steps: a line is broken where more than this is missing
+const MOTORS_ON = 16;                 // a bit of the flags
+let points = [];
+function onChart(buffer) {
+  const d = new DataView(buffer);
+  if (d.getUint8(0) != 1) return;
+  const n = d.getUint8(1);
+  for (let i = 0; i < n; i++) points.push(readPoint(d, 4 + i * POINT));
+  if (!points.length) return;
+  // After a restart the robot counts its steps from zero again.
+  const newest = points[points.length - 1].step;
+  if (newest < points[0].step) points = points.slice(-n);
+  points = points.filter(p => p.step >= newest - SPAN);
+}
+function readPoint(d, o) {
+  const s16 = (at, scale) => { const v = d.getInt16(o + at, true); return v == NONE ? NaN : v / scale; };
+  return {
+    step: d.getUint32(o, true), theta: s16(4, 100), target: s16(6, 100), omega: s16(8, 10),
+    u: s16(10, 100), uPid: s16(12, 100), uLqr: s16(14, 100), uNn: s16(16, 100),
+    v: s16(18, 1000), vRef: s16(20, 1000), w: s16(22, 10), wRef: s16(24, 10), flags: d.getUint8(o + 26)};
+}
+
+// Clears a canvas and fits it to its size on the screen. Returns its context, width and height.
+function prepare(canvas) {
+  const r = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width != Math.round(w * r)) { canvas.width = Math.round(w * r); canvas.height = Math.round(h * r); }
+  const g = canvas.getContext('2d');
+  g.setTransform(r, 0, 0, r, 0, 0);
+  g.clearRect(0, 0, w, h);
+  return [g, w, h];
+}
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function segment(g, x0, y0, x1, y1, color) {
+  g.strokeStyle = color; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+}
+// A line through the points at (xOf(step), yOf(value)). It is broken where points or values are missing.
+function curveLine(g, list, key, xOf, yOf, color, width) {
+  g.strokeStyle = color; g.lineWidth = width; g.beginPath();
+  let before = null;
+  for (const p of list) {
+    if (isNaN(p[key])) { before = null; continue; }
+    const x = xOf(p.step), y = yOf(p[key]);
+    if (before && p.step - before.step <= GAP) g.lineTo(x, y); else g.moveTo(x, y);
+    before = p;
+  }
+  g.stroke();
+}
+function largest(list, ...keys) {
+  let peak = 0;
+  for (const p of list) for (const key of keys) if (!isNaN(p[key])) peak = Math.max(peak, Math.abs(p[key]));
+  return peak;
+}
+
+// The tilt, the command to the motors and what each controller asks for.
+function drawBalance() {
+  const [g, w, h] = prepare($('chart'));
+  segment(g, 0, h / 2, w, h / 2, '#444');
+  if (!points.length) return;
+  const newest = points[points.length - 1].step;
+  const xOf = step => w * (1 - (newest - step) / SPAN);
+  const yOf = full => v => h / 2 - Math.max(-1, Math.min(1, v / full)) * (h / 2 - 4);
+
+  // Green where the motors came on, red where they went off.
+  for (let k = 1; k < points.length; k++) {
+    const was = points[k - 1].flags & MOTORS_ON, is = points[k].flags & MOTORS_ON, x = xOf(points[k].step);
+    if (was != is) segment(g, x, 0, x, h, is ? '#2a2' : '#e55');
+  }
+  g.globalAlpha = 0.75;
+  curveLine(g, points, 'uPid', xOf, yOf(100), css('--pid'), 1);
+  curveLine(g, points, 'uLqr', xOf, yOf(100), css('--lqr'), 1);
+  curveLine(g, points, 'uNn', xOf, yOf(100), css('--nn'), 1);
+  g.globalAlpha = 1;
+  curveLine(g, points, 'u', xOf, yOf(100), '#fff', 1.2);
+
+  const peak = largest(points, 'theta');
+  const scale = [5, 10, 20, 45, 90, 180].find(v => v >= peak) || 180;
+  $('scale').textContent = scale;
+  curveLine(g, points, 'theta', xOf, yOf(scale), css('--tilt'), 1.8);
+}
+
+// The speed in the upper half and the turn rate in the lower one, each with what was asked for as a dashed line.
+function drawDrive() {
+  const [g, w, h] = prepare($('dchart'));
+  const lane = h / 2, upper = lane / 2, lower = lane * 1.5;
+  segment(g, 0, upper, w, upper, '#444');
+  segment(g, 0, lower, w, lower, '#444');
+  if (!points.length) return;
+  const newest = points[points.length - 1].step;
+  const recent = points.filter(p => p.step >= newest - DSPAN);
+  const xOf = step => w * (1 - (newest - step) / DSPAN);
+  const yOf = (middle, full) => v => middle - v / full * (lane / 2 - 3);
+
+  const vFull = Math.max(largest(recent, 'v', 'vRef'), limits.v, 0.05);
+  const wFull = Math.max(largest(recent, 'w', 'wRef'), limits.w, 10);
+  $('vscale').textContent = (vFull * 100).toFixed(0);
+  $('wscale').textContent = wFull.toFixed(0);
+
+  g.setLineDash([4, 3]);
+  curveLine(g, recent, 'vRef', xOf, yOf(upper, vFull), css('--tilt'), 1.5);
+  curveLine(g, recent, 'wRef', xOf, yOf(lower, wFull), css('--pid'), 1.5);
+  g.setLineDash([]);
+  curveLine(g, recent, 'v', xOf, yOf(upper, vFull), css('--tilt'), 1.5);
+  curveLine(g, recent, 'w', xOf, yOf(lower, wFull), css('--pid'), 1.5);
+}
+setInterval(() => { drawBalance(); drawDrive(); }, 66);
+
+// --- Driving ---
+// Three ways to drive. Each gives a speed and a turn rate within the limits of the robot:
+//   keys     arrows or W A S D. Up or down is full speed, a side key with it makes an arc, a side key alone a spin.
+//   pad      drag the ball.
+//   gamepad  left stick forward and back, right stick left and right.
+//
+// While a control is off centre, a command goes out every 50 ms. The robot stops if they stop coming. After that, and
+// after every start, it waits until the controls have been at rest once. So the page sends two zeros before the first
+// real command and three after the last one.
+const DRIVE_MS = 50, DEAD = 0.1, KEY_ARC = 0.4, ZEROS_BEFORE = 2, ZEROS_AFTER = 3, QUIET_MS = 300;
+const ARROWS = {ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right'};
+const LETTERS = {KeyW: 'up', KeyS: 'down', KeyA: 'left', KeyD: 'right'};
+const SIGNS = {up: '↑', down: '↓', left: '←', right: '→'};
+let keys = new Set(), taps = new Set(), padAt = null, limits = {v: 0, w: 0};
+let zerosBefore = 0, zerosAfter = 0, lastSentAt = 0;
+
+function keyId(e) {
+  const arrow = ARROWS[e.key] || ARROWS[e.code];
+  return arrow ? 'arrow:' + arrow : LETTERS[e.code] ? 'letter:' + LETTERS[e.code] : null;
+}
+// Nothing near the centre, then a straight line up to 1.
+function curve(a) {
+  const m = Math.abs(a);
+  return m < DEAD ? 0 : Math.sign(a) * Math.min(1, (m - DEAD) / (1 - DEAD));
+}
+function gamepad() {
+  let pads = [];
+  try { pads = navigator.getGamepads ? navigator.getGamepads() : []; } catch (e) {}
+  for (const g of pads) {
+    if (!g || g.axes.length < 4) continue;
+    const fv = curve(-g.axes[1]), fw = curve(-g.axes[2]);
+    if (fv || fw) return [fv, fw];
+  }
+  return null;
+}
+function held() { return taps.size ? new Set([...keys, ...taps]) : keys; }
+function keysWanted() {
+  let x = 0, y = 0;
+  for (const id of held()) {
+    const d = id.split(':')[1];
+    x += d == 'right' ? 1 : d == 'left' ? -1 : 0;
+    y += d == 'up' ? 1 : d == 'down' ? -1 : 0;
+  }
+  x = Math.max(-1, Math.min(1, x)); y = Math.max(-1, Math.min(1, y));
+  return [y, x ? -x * (y ? KEY_ARC : 1) : 0];
+}
+// Forward and left, each -1..1.
+function wanted() {
+  if (padAt) return [curve(padAt[1]), curve(-padAt[0])];
+  return gamepad() || keysWanted();
+}
+function release() {
+  keys.clear(); taps.clear(); padAt = null; placeKnob(0, 0);
+  zerosBefore = 0; zerosAfter = 0;
+  send('d 0 0');
+}
+addEventListener('blur', release);
+addEventListener('pagehide', release);
+document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const id = keyId(e);
+  if (!id) return;
+  if (e.target.tagName == 'INPUT') {
+    if (!id.startsWith('arrow:')) return;     // a letter in a field is typing
+    e.target.blur();                          // an arrow drives, it must not change the number
+  }
+  e.preventDefault(); keys.add(id); taps.add(id);
+}, true);
+document.addEventListener('keyup', e => { const id = keyId(e); if (id) keys.delete(id); }, true);
+
+const pad = $('pad'), knob = $('knob');
+function placeKnob(x, y) {
+  const r = pad.clientWidth / 2 - 22;
+  knob.style.transform = 'translate(' + (x * r) + 'px,' + (-y * r) + 'px)';
+}
+function padMove(e) {
+  const b = pad.getBoundingClientRect(), r = b.width / 2;
+  let x = (e.clientX - b.left - r) / r, y = -(e.clientY - b.top - r) / r;
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  padAt = [x, y]; placeKnob(x, y);
+}
+const padUp = () => { padAt = null; placeKnob(0, 0); };
+pad.addEventListener('pointerdown', e => { try { pad.setPointerCapture(e.pointerId); } catch (err) {} padMove(e); });
+pad.addEventListener('pointermove', e => { if (padAt) padMove(e); });
+pad.addEventListener('pointerup', padUp);
+pad.addEventListener('pointercancel', padUp);
+
+function driveTick() {
+  const [fv, fw] = wanted();
+  if (!padAt) {       // the ball shows what the keys ask for
+    const m = Math.hypot(fv, fw), k = m > 1 ? 1 / m : 1;
+    placeKnob(-fw * k, fv * k);
+  }
+  const now = Date.now();
+  if (fv || fw) {
+    if (zerosAfter == 0 && now - lastSentAt > QUIET_MS) zerosBefore = ZEROS_BEFORE;
+    zerosAfter = ZEROS_AFTER;
+    if (zerosBefore > 0) { zerosBefore--; send('d 0 0'); }
+    else send('d ' + (fv * limits.v).toFixed(3) + ' ' + (fw * limits.w).toFixed(1));
+    lastSentAt = now;
+  } else if (zerosAfter > 0) {
+    zerosAfter--; send('d 0 0'); lastSentAt = now;
+  }
+  taps.clear();
+  showKeys();
+}
+setInterval(driveTick, DRIVE_MS);
+
+function showKeys() {
+  const signs = [...new Set([...held()].map(id => SIGNS[id.split(':')[1]]))].join('');
+  const away = !document.hasFocus();
+  $('keyshow').className = away ? 'away' : signs ? 'on' : '';
+  $('keyshow').textContent = away ? 'click the page to use the keys' : 'keys ' + signs;
+}
+function showDrive(s) {
+  limits = {v: s.vmax || 0, w: s.wmax || 0};
+  $('zero').className = s.zero && s.mode == 'balancing' && zerosAfter > 0 ? 'on' : '';
+  $('dv').textContent = (s.v * 100).toFixed(1) + ' / ' + (s.vref * 100).toFixed(1);
+  $('dw').textContent = (points.length ? points[points.length - 1].w : 0).toFixed(0) + ' / ' + s.wref.toFixed(0);
+  $('dhead').textContent = s.head.toFixed(1);
+  $('dx').textContent = ((s.x - s.xhold) * 100).toFixed(1);
+  $('dinfo').textContent = !limits.v && !limits.w ? 'Driving is off: the top speed and the top turn rate are 0.' :
+    s.mode != 'balancing' ? 'The robot drives only while it balances.' :
+    'Arrows or W A S D, the pad, or a gamepad. Limits ' + (limits.v * 100).toFixed(0) + ' cm/s and ' +
+    limits.w.toFixed(0) + '°/s.' + (s.dead ? ' The link was lost ' + s.dead + ' time(s).' : '');
+}
+
+connect();
+</script>
+</body>
+</html>

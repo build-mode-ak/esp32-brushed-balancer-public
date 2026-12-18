@@ -1,0 +1,8 @@
+# PlatformIO build output and editor state
+.pio/
+.vscode/
+.idea/
+
+# Python bytecode of the tools
+__pycache__/
+*.pyc
